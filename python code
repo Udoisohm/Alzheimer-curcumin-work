@@ -1,0 +1,546 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.special import eval_genlaguerre, gammaln
+from scipy.optimize import brentq
+import os, zipfile, json, textwrap
+
+# ============================================================
+# Rebuilt research-grade plots from the manuscript equations
+# ============================================================
+
+# -----------------------------
+# 1. Global plotting style
+# -----------------------------
+plt.rcParams.update({
+    "font.family": "DejaVu Sans",
+    "font.size": 13,
+    "font.weight": "bold",
+    "axes.labelweight": "bold",
+    "axes.titleweight": "bold",
+    "axes.linewidth": 2.0,
+    "lines.linewidth": 3.2,
+    "xtick.major.width": 1.8,
+    "ytick.major.width": 1.8,
+    "xtick.major.size": 5.5,
+    "ytick.major.size": 5.5,
+    "legend.frameon": True,
+    "legend.edgecolor": "black",
+    "legend.framealpha": 0.94,
+    "figure.dpi": 150
+})
+
+COLORS = {
+    "red": "#DC143C",
+    "blue": "#1E3A8A",
+    "orange": "#F97316",
+    "black": "#111111"
+}
+THEME = [COLORS["black"], COLORS["blue"], COLORS["orange"], COLORS["red"]]
+LSTYLES = ["-", "--", "-.", ":"]
+
+# -----------------------------
+# 2. Output directory
+# -----------------------------
+outdir = "/mnt/data/rebuilt_amyloid_curcumin_thz_plots"
+os.makedirs(outdir, exist_ok=True)
+
+# -----------------------------
+# 3. Physical constants
+# -----------------------------
+HBAR = 1.054571817e-34
+H = 6.62607015e-34
+NA = 6.02214076e23
+
+# -----------------------------
+# 4. Central manuscript parameters
+# -----------------------------
+De0_kJmol = 14.0
+De0 = De0_kJmol * 1000.0 / NA                  # J per bond
+mu_eff = 3.69e-25                              # kg
+omega0 = 2.0 * np.pi * 1.0e12                  # rad s^-1
+a0 = omega0 * np.sqrt(mu_eff / (2.0 * De0))    # m^-1
+lambda0 = np.sqrt(2.0 * mu_eff * De0) / (HBAR * a0)
+xe0 = HBAR * omega0 / (4.0 * De0)
+
+aL = 0.47e-9                                   # m
+gamma0 = 0.5e12                                # s^-1, 0.5 ps^-1
+delta_d = 0.05e-9                              # m
+
+# Main physically motivated partition: eta > 2 chi, alpha = eta + 2 chi
+alpha = 0.15
+eta = 0.12
+chi = (alpha - eta) / 2.0
+
+# THz fields used for Rabi plots
+E0_values = np.array([1e2, 1e3, 1e4, 1e5])      # V/m
+
+# Effective dipole derivative dμ/dq.
+# This is a model input that must later be replaced by DFT/MD-derived dipole derivatives.
+mu_prime = 1.0e-19                              # C, effective derivative scale for demonstration
+
+# -----------------------------
+# 5. Model functions from manuscript equations
+# -----------------------------
+def De(theta, eta_=eta):
+    return De0 * (1.0 - eta_ * theta)
+
+def a_theta(theta, chi_=chi):
+    return a0 * (1.0 - chi_ * theta)
+
+def omega_theta(theta, eta_=eta, chi_=chi):
+    return omega0 * (1.0 - chi_ * theta) * np.sqrt(1.0 - eta_ * theta)
+
+def xe_theta(theta, eta_=eta, chi_=chi):
+    return HBAR * omega_theta(theta, eta_, chi_) / (4.0 * De(theta, eta_))
+
+def lambda_theta(theta, eta_=eta, chi_=chi):
+    return lambda0 * np.sqrt(1.0 - eta_ * theta) / (1.0 - chi_ * theta)
+
+def gamma_stability(theta, eta_=eta, chi_=chi):
+    return lambda_theta(theta, eta_, chi_) / lambda0
+
+def nu_max(theta, eta_=eta, chi_=chi):
+    return np.floor(lambda_theta(theta, eta_, chi_) - 0.5).astype(int)
+
+def E_nu(nu, theta, eta_=eta, chi_=chi):
+    w = omega_theta(theta, eta_, chi_)
+    xe = xe_theta(theta, eta_, chi_)
+    return HBAR * w * (nu + 0.5) * (1.0 - xe * (nu + 0.5))
+
+def omega_transition(nu, theta, eta_=eta, chi_=chi):
+    return omega_theta(theta, eta_, chi_) * (1.0 - 2.0 * xe_theta(theta, eta_, chi_) * (nu + 1.0))
+
+def resonance_shift(nu, theta, eta_=eta, chi_=chi):
+    return omega_transition(nu, theta, eta_, chi_) - omega_transition(nu, 0.0, eta_, chi_)
+
+def selectivity(nu, theta, gamma_=gamma0, eta_=eta, chi_=chi):
+    return np.abs(resonance_shift(nu, theta, eta_, chi_)) / gamma_
+
+def morse_potential(q, theta, eta_=eta, chi_=chi):
+    return De(theta, eta_) * (1.0 - np.exp(-a_theta(theta, chi_) * q))**2
+
+# -----------------------------
+# 6. Numerically evaluated Morse wavefunctions and q overlaps
+# -----------------------------
+def morse_wavefunction(nu, theta, q_grid, eta_=eta, chi_=chi):
+    """Morse eigenfunction normalized numerically on q_grid."""
+    lam = lambda_theta(theta, eta_, chi_)
+    a = a_theta(theta, chi_)
+    beta = lam - nu - 0.5
+    y = 2.0 * lam * np.exp(-a * q_grid)
+
+    # Associated Laguerre polynomial L_n^{2 beta}(y)
+    L = eval_genlaguerre(int(nu), 2.0 * beta, y)
+
+    # Use log-safe expression for y^beta * exp(-y/2)
+    log_core = beta * np.log(np.maximum(y, 1e-300)) - y / 2.0
+    psi = np.exp(log_core) * L
+
+    # Normalize numerically
+    norm = np.sqrt(np.trapz(psi**2, q_grid))
+    if norm == 0 or not np.isfinite(norm):
+        return np.zeros_like(q_grid)
+    return psi / norm
+
+# q grid for overlap integrals. Start slightly negative and extend enough for tails.
+q_grid = np.linspace(-0.08e-9, 1.6e-9, 5000)
+
+def q_matrix_element(nu, theta, eta_=eta, chi_=chi):
+    """Numerical <nu+1|q|nu> from normalized Morse eigenfunctions."""
+    psi_n = morse_wavefunction(nu, theta, q_grid, eta_, chi_)
+    psi_np1 = morse_wavefunction(nu + 1, theta, q_grid, eta_, chi_)
+    return np.trapz(psi_np1 * q_grid * psi_n, q_grid)
+
+def transition_dipole(nu, theta, eta_=eta, chi_=chi):
+    """μ_n,n+1 = μ' <n+1|q|n>; returns C m."""
+    return mu_prime * q_matrix_element(nu, theta, eta_, chi_)
+
+def rabi_frequency(nu, theta, E0, eta_=eta, chi_=chi):
+    return E0 * np.abs(transition_dipole(nu, theta, eta_, chi_)) / HBAR
+
+def absorption_ss(nu, theta, omega_grid, E0=1e5, eta_=eta, chi_=chi):
+    Om = rabi_frequency(nu, theta, E0, eta_, chi_)
+    wres = omega_transition(nu, theta, eta_, chi_)
+    delta = omega_grid - wres
+    return (Om**2 / 2.0) / (delta**2 + gamma0**2 / 4.0 + Om**2 / 2.0)
+
+# -----------------------------
+# 7. Defect state quantities
+# -----------------------------
+def estimate_J0(fraction=0.02):
+    """Adopt manuscript local-mode-compatible transfer integral J0 << De0."""
+    return fraction * De0
+
+J0 = estimate_J0(0.02)
+
+def defect_energy_shift(nu, theta, eta_=eta, chi_=chi):
+    return E_nu(nu, theta, eta_, chi_) - E_nu(nu, 0.0, eta_, chi_)
+
+def localization_length(nu, theta, eta_=eta, chi_=chi):
+    """ξ = aL / arccosh(|Ed-e0|/(2|J0|)), only meaningful outside band."""
+    gap_ratio = np.abs(defect_energy_shift(nu, theta, eta_, chi_)) / (2.0 * np.abs(J0))
+    gap_ratio = np.maximum(gap_ratio, 1.000001)
+    return aL / np.arccosh(gap_ratio)
+
+def U_profile(site_offsets, theta, nu=0):
+    xi = localization_length(nu, theta)
+    return np.exp(-2.0 * np.abs(site_offsets) * aL / xi)
+
+# -----------------------------
+# 8. Destabilization quantities
+# -----------------------------
+def pi_progress(nu, theta, eta_=eta, chi_=chi):
+    vmax = np.maximum(nu_max(theta, eta_, chi_), 1)
+    return np.minimum(nu / vmax, 1.0)
+
+def sweep_bandwidth(theta, eta_=eta, chi_=chi):
+    vmax = np.maximum(nu_max(theta, eta_, chi_), 1)
+    w_start = omega_transition(0, theta, eta_, chi_)
+    w_end = omega_transition(vmax - 1, theta, eta_, chi_)
+    return np.maximum(w_start - w_end, 0.0)
+
+# -----------------------------
+# 9. Plot helpers
+# -----------------------------
+def style_axis(ax, xlabel, ylabel, title):
+    ax.set_xlabel(xlabel, fontweight="bold")
+    ax.set_ylabel(ylabel, fontweight="bold")
+    ax.set_title(title, fontweight="bold", pad=12)
+    ax.grid(True, alpha=0.25, linewidth=0.8)
+    for spine in ax.spines.values():
+        spine.set_linewidth(2.0)
+    ax.tick_params(width=1.8, length=5.5)
+
+def savefig(name):
+    path = os.path.join(outdir, name)
+    plt.tight_layout()
+    plt.savefig(path, dpi=600, bbox_inches="tight")
+    plt.close()
+    return path
+
+paths = []
+
+theta_grid = np.linspace(0, 1, 301)
+theta_sets = [0.0, 0.25, 0.50, 0.75, 1.0]
+plot_cols = [COLORS["black"], COLORS["blue"], COLORS["orange"], COLORS["red"], COLORS["black"]]
+plot_styles = ["-", "--", "-.", ":", (0, (5, 2, 1, 2))]
+
+# ============================================================
+# FIGURE 1: Morse potential renormalization
+# ============================================================
+q_nm = np.linspace(-0.05, 0.35, 900)
+q_m = q_nm * 1e-9
+
+fig, ax = plt.subplots(figsize=(7.8, 5.6))
+for i, th in enumerate(theta_sets):
+    V = morse_potential(q_m, th) * NA / 1000.0
+    ax.plot(q_nm, V, color=plot_cols[i], linestyle=plot_styles[i], linewidth=3.2,
+            label=fr"$\theta_{{curc}}={th:.2f}$")
+style_axis(ax, "Displacement coordinate, q (nm)", r"$V_M(q)$ (kJ mol$^{-1}$)",
+           "Curcumin-Renormalized Morse Potential")
+ax.legend(fontsize=10, loc="lower right")
+paths.append(savefig("Figure_1_Morse_potential_renormalization.png"))
+
+# ============================================================
+# FIGURE 2: Morse parameter renormalization
+# ============================================================
+fig, ax = plt.subplots(figsize=(7.8, 5.6))
+ax.plot(theta_grid, De(theta_grid)/De0, color=COLORS["blue"], linestyle="-", linewidth=3.2, label=r"$D_e(\theta)/D_e^{(0)}$")
+ax.plot(theta_grid, a_theta(theta_grid)/a0, color=COLORS["orange"], linestyle="--", linewidth=3.2, label=r"$a(\theta)/a_0$")
+ax.plot(theta_grid, omega_theta(theta_grid)/omega0, color=COLORS["red"], linestyle="-.", linewidth=3.2, label=r"$\omega(\theta)/\omega_0$")
+ax.plot(theta_grid, gamma_stability(theta_grid), color=COLORS["black"], linestyle=":", linewidth=3.2, label=r"$\Gamma(\theta)$")
+style_axis(ax, r"Curcumin occupancy, $\theta_{curc}$", "Normalized value",
+           "Occupancy-Dependent Morse Parameter Renormalization")
+ax.legend(fontsize=10, loc="best")
+paths.append(savefig("Figure_2_Morse_parameter_renormalization.png"))
+
+# ============================================================
+# FIGURE 3: Eigenspectrum and level spacing
+# ============================================================
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.8))
+v_plot = np.arange(0, 16)
+for i, th in enumerate([0, 0.4, 0.7, 1.0]):
+    v_allowed = v_plot[v_plot <= nu_max(th)]
+    Evals = E_nu(v_allowed, th) * NA / 1000.0
+    axes[0].plot(v_allowed, Evals, marker="o", markersize=5.5,
+                 color=THEME[i], linestyle=LSTYLES[i], linewidth=3.0,
+                 label=fr"$\theta={th:.1f}$")
+    spacings = (E_nu(v_allowed[:-1] + 1, th) - E_nu(v_allowed[:-1], th)) * NA / 1000.0
+    axes[1].plot(v_allowed[:-1], spacings, marker="s", markersize=5.0,
+                 color=THEME[i], linestyle=LSTYLES[i], linewidth=3.0,
+                 label=fr"$\theta={th:.1f}$")
+style_axis(axes[0], r"Quantum number, $\nu$", r"$E_\nu$ (kJ mol$^{-1}$)",
+           "A. Occupancy-Dependent Eigenspectrum")
+style_axis(axes[1], r"Initial quantum number, $\nu$", r"$E_{\nu+1}-E_\nu$ (kJ mol$^{-1}$)",
+           "B. Adjacent Level Spacing")
+axes[0].legend(fontsize=10)
+axes[1].legend(fontsize=10)
+paths.append(savefig("Figure_3_Eigenspectrum_and_level_spacing.png"))
+
+# ============================================================
+# FIGURE 4: Stability index and bound states
+# ============================================================
+fig, ax1 = plt.subplots(figsize=(7.8, 5.6))
+ax1.plot(theta_grid, gamma_stability(theta_grid), color=COLORS["blue"], linewidth=3.4, label=r"$\Gamma(\theta)$")
+ax1.axhline(1.0, color=COLORS["black"], linestyle="--", linewidth=2.4, label="Native limit")
+style_axis(ax1, r"Curcumin occupancy, $\theta_{curc}$", r"Stability index, $\Gamma(\theta)$",
+           "Stability Index and Bound-State Capacity")
+ax2 = ax1.twinx()
+ax2.step(theta_grid, nu_max(theta_grid), where="post", color=COLORS["red"], linewidth=3.0, label=r"$\nu_{max}(\theta)$")
+ax2.set_ylabel(r"Maximum bound state, $\nu_{max}$", fontweight="bold")
+ax2.tick_params(width=1.8, length=5.5)
+for spine in ax2.spines.values():
+    spine.set_linewidth(2.0)
+lines1, labels1 = ax1.get_legend_handles_labels()
+lines2, labels2 = ax2.get_legend_handles_labels()
+ax1.legend(lines1 + lines2, labels1 + labels2, fontsize=10, loc="best")
+paths.append(savefig("Figure_4_Stability_index_bound_states.png"))
+
+# ============================================================
+# FIGURE 5: Resonance red shift
+# ============================================================
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.8))
+for i, nu in enumerate([0, 1, 2, 3]):
+    freq = omega_transition(nu, theta_grid) / (2*np.pi*1e12)
+    shift = resonance_shift(nu, theta_grid) / (2*np.pi*1e9)
+    axes[0].plot(theta_grid, freq, color=THEME[i], linestyle=LSTYLES[i], linewidth=3.0,
+                 label=fr"$\nu={nu}\rightarrow {nu+1}$")
+    axes[1].plot(theta_grid, shift, color=THEME[i], linestyle=LSTYLES[i], linewidth=3.0,
+                 label=fr"$\nu={nu}\rightarrow {nu+1}$")
+style_axis(axes[0], r"Curcumin occupancy, $\theta_{curc}$", "Transition frequency (THz)",
+           "A. THz Transition Frequencies")
+style_axis(axes[1], r"Curcumin occupancy, $\theta_{curc}$", "Resonance shift (GHz)",
+           "B. Curcumin-Induced Red Shift")
+axes[1].axhline(0, color=COLORS["black"], linestyle="--", linewidth=2.0)
+axes[0].legend(fontsize=10)
+axes[1].legend(fontsize=10)
+paths.append(savefig("Figure_5_Resonance_frequency_shift.png"))
+
+# ============================================================
+# FIGURE 6: Spectral selectivity
+# ============================================================
+fig, ax = plt.subplots(figsize=(7.8, 5.6))
+for i, nu in enumerate([0, 1, 2, 3]):
+    ax.plot(theta_grid, selectivity(nu, theta_grid), color=THEME[i], linestyle=LSTYLES[i],
+            linewidth=3.2, label=fr"$\nu={nu}\rightarrow {nu+1}$")
+ax.axhline(1.0, color=COLORS["black"], linestyle="--", linewidth=2.8, label=r"$S=1$ threshold")
+style_axis(ax, r"Curcumin occupancy, $\theta_{curc}$", r"Selectivity factor, $S(\theta)$",
+           "Spectral Selectivity of Curcumin-Shifted Resonances")
+ax.legend(fontsize=10)
+paths.append(savefig("Figure_6_Spectral_selectivity_factor.png"))
+
+# ============================================================
+# FIGURE 7: Absorption lineshape using numerically computed dipoles
+# ============================================================
+freq_THz = np.linspace(0.80, 1.05, 1200)
+omega_grid = 2*np.pi*freq_THz*1e12
+fig, ax = plt.subplots(figsize=(7.8, 5.6))
+for i, th in enumerate([0.0, 0.4, 0.7, 1.0]):
+    P = absorption_ss(0, th, omega_grid, E0=1e5)
+    P = P / np.max(P)
+    ax.plot(freq_THz, P, color=THEME[i], linestyle=LSTYLES[i], linewidth=3.2,
+            label=fr"$\theta={th:.1f}$")
+style_axis(ax, "THz frequency (THz)", "Normalized absorption",
+           "Absorption Lineshape Evolution")
+ax.legend(fontsize=10)
+paths.append(savefig("Figure_7_Absorption_lineshape_evolution.png"))
+
+# ============================================================
+# FIGURE 8: Rabi frequency from numerical transition dipoles
+# ============================================================
+fig, ax = plt.subplots(figsize=(7.8, 5.6))
+for i, E0 in enumerate(E0_values):
+    Om = np.array([rabi_frequency(0, th, E0) for th in theta_grid]) / (2*np.pi*1e6)
+    ax.plot(theta_grid, Om, color=THEME[i], linestyle=LSTYLES[i], linewidth=3.2,
+            label=fr"$E_0={E0:.0e}$ V m$^{{-1}}$")
+style_axis(ax, r"Curcumin occupancy, $\theta_{curc}$", r"$\Omega_R/2\pi$ (MHz)",
+           "Rabi Frequency from Numerical Morse Transition Dipoles")
+ax.legend(fontsize=10)
+paths.append(savefig("Figure_8_Rabi_frequency.png"))
+
+# ============================================================
+# FIGURE 9: Defect localization length
+# ============================================================
+fig, ax = plt.subplots(figsize=(7.8, 5.6))
+xi_nm = np.array([localization_length(0, th) for th in theta_grid]) * 1e9
+ax.plot(theta_grid, xi_nm, color=COLORS["red"], linestyle="-", linewidth=3.4, label=r"$\xi(\theta)$")
+style_axis(ax, r"Curcumin occupancy, $\theta_{curc}$", r"Localization length, $\xi$ (nm)",
+           "Defect-State Localization Length")
+ax.legend(fontsize=10)
+paths.append(savefig("Figure_9_Localization_length.png"))
+
+# ============================================================
+# FIGURE 10: Energy localization profile
+# ============================================================
+site_offsets = np.arange(-10, 11)
+fig, ax = plt.subplots(figsize=(7.8, 5.6))
+for i, th in enumerate([0.25, 0.50, 0.75, 1.00]):
+    U = U_profile(site_offsets, th)
+    ax.plot(site_offsets, U, marker="o", markersize=5, color=THEME[i],
+            linestyle=LSTYLES[i], linewidth=3.0, label=fr"$\theta={th:.2f}$")
+style_axis(ax, r"Lattice site offset, $n-n_c$", r"$U(n)/U_0$",
+           "Spatial Confinement of THz-Deposited Energy")
+ax.set_yscale("log")
+ax.legend(fontsize=10)
+paths.append(savefig("Figure_10_Spatial_energy_localization.png"))
+
+# ============================================================
+# FIGURE 11: Destabilization progress and sweep bandwidth
+# ============================================================
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.8))
+for i, nu in enumerate([5, 15, 30, 50]):
+    axes[0].plot(theta_grid, pi_progress(nu, theta_grid), color=THEME[i], linestyle=LSTYLES[i],
+                 linewidth=3.0, label=fr"$\nu={nu}$")
+axes[0].axhline(1, color=COLORS["black"], linestyle="--", linewidth=2.4, label=r"$\Pi=1$")
+style_axis(axes[0], r"Curcumin occupancy, $\theta_{curc}$", r"$\Pi=\nu/\nu_{max}(\theta)$",
+           "A. Destabilization Progress")
+sweep_THz = sweep_bandwidth(theta_grid) / (2*np.pi*1e12)
+axes[1].plot(theta_grid, sweep_THz, color=COLORS["orange"], linewidth=3.4, label=r"$\Delta\omega_{sweep}/2\pi$")
+style_axis(axes[1], r"Curcumin occupancy, $\theta_{curc}$", "Sweep bandwidth (THz)",
+           "B. Down-Chirp Sweep Bandwidth")
+axes[0].legend(fontsize=10)
+axes[1].legend(fontsize=10)
+paths.append(savefig("Figure_11_Destabilization_progress_sweep.png"))
+
+# ============================================================
+# FIGURE 12: Destabilization phase diagram
+# ============================================================
+theta_phase = np.linspace(0, 1, 320)
+freq_phase = np.linspace(0.82, 1.02, 320)
+T, F = np.meshgrid(theta_phase, freq_phase)
+
+wres_THz = omega_transition(0, T)/(2*np.pi*1e12)
+detuning_THz = np.abs(F - wres_THz)
+linewidth_THz = gamma0/(2*np.pi*1e12)
+
+S_phase = selectivity(0, T)
+Pi_phase = pi_progress(50, T)  # high-lying state chosen to represent near-continuum progress
+
+condition = (
+    (S_phase > 1.0).astype(float) *
+    (detuning_THz < linewidth_THz).astype(float) *
+    (Pi_phase > 0.75).astype(float)
+)
+
+# Smooth score for visualization
+score = np.exp(-(detuning_THz / linewidth_THz)**2) * np.clip(S_phase, 0, 2)/2 * Pi_phase
+
+fig, ax = plt.subplots(figsize=(8.0, 5.8))
+cf = ax.contourf(T, F, score, levels=30, cmap="inferno")
+cbar = plt.colorbar(cf, ax=ax)
+cbar.set_label("Destabilization permissive score", fontweight="bold")
+cbar.ax.tick_params(width=1.6)
+
+ax.plot(theta_phase, omega_transition(0, theta_phase)/(2*np.pi*1e12),
+        color=COLORS["blue"], linestyle="-", linewidth=3.0, label="Resonance curve")
+
+try:
+    ax.contour(T, F, S_phase, levels=[1.0], colors=[COLORS["black"]], linewidths=2.6, linestyles="--")
+except Exception:
+    pass
+
+style_axis(ax, r"Curcumin occupancy, $\theta_{curc}$", "THz carrier frequency (THz)",
+           "Destabilization Phase Diagram")
+ax.legend(fontsize=10, loc="upper right")
+paths.append(savefig("Figure_12_Destabilization_phase_diagram.png"))
+
+# ============================================================
+# FIGURE 13: Sensitivity analysis
+# ============================================================
+fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+# A: De sensitivity
+for i, De_kJ in enumerate([8, 14, 20]):
+    De_save = De0
+    # Instead of modifying globals, scale the resonance shift by recalculating local functions inline
+    De_alt = De_kJ * 1000 / NA
+    a_alt = omega0 * np.sqrt(mu_eff/(2*De_alt))
+    lam_alt = np.sqrt(2*mu_eff*De_alt)/(HBAR*a_alt)
+    xe_alt = HBAR*omega0/(4*De_alt)
+    # approximate central model with De0 replaced, preserving eta/chi
+    vals = []
+    for th in theta_grid:
+        w_alt = omega0*(1-chi*th)*np.sqrt(1-eta*th)
+        De_th = De_alt*(1-eta*th)
+        xe_th = HBAR*w_alt/(4*De_th)
+        dw = w_alt*(1-2*xe_th) - omega0*(1-2*xe_alt)
+        vals.append(abs(dw)/gamma0)
+    axes[0,0].plot(theta_grid, vals, color=THEME[i+1 if i+1 < 4 else 0],
+                   linestyle=LSTYLES[i], linewidth=3.0, label=fr"$D_e^0={De_kJ}$ kJ mol$^{{-1}}$")
+axes[0,0].axhline(1, color=COLORS["black"], linestyle="--", linewidth=2.4)
+style_axis(axes[0,0], r"$\theta_{curc}$", r"$S(\theta)$", "A. Sensitivity to $D_e^{(0)}$")
+axes[0,0].legend(fontsize=9)
+
+# B: gamma sensitivity
+for i, gam_ps in enumerate([0.1, 0.5, 1.0]):
+    axes[0,1].plot(theta_grid, selectivity(0, theta_grid, gamma_=gam_ps*1e12),
+                   color=THEME[i+1 if i+1 < 4 else 0], linestyle=LSTYLES[i], linewidth=3.0,
+                   label=fr"$\gamma_0={gam_ps}$ ps$^{{-1}}$")
+axes[0,1].axhline(1, color=COLORS["black"], linestyle="--", linewidth=2.4)
+style_axis(axes[0,1], r"$\theta_{curc}$", r"$S(\theta)$", "B. Sensitivity to Dephasing")
+axes[0,1].legend(fontsize=9)
+
+# C: partitions sensitivity
+partitions = [
+    (0.15, 0.00, r"$\eta=\alpha,\chi=0$"),
+    (0.00, 0.075, r"$\eta=0,\chi=\alpha/2$"),
+    (0.10, 0.025, r"$\eta=2\chi$")
+]
+for i, (et, ch, lab) in enumerate(partitions):
+    axes[1,0].plot(theta_grid, selectivity(0, theta_grid, eta_=et, chi_=ch),
+                   color=THEME[i+1 if i+1 < 4 else 0], linestyle=LSTYLES[i], linewidth=3.0, label=lab)
+axes[1,0].axhline(1, color=COLORS["black"], linestyle="--", linewidth=2.4)
+style_axis(axes[1,0], r"$\theta_{curc}$", r"$S(\theta)$", "C. Sensitivity to Renormalization Partition")
+axes[1,0].legend(fontsize=9)
+
+# D: E0 field and Rabi
+for i, E0 in enumerate(E0_values):
+    vals = np.array([rabi_frequency(0, th, E0) for th in theta_grid])/(2*np.pi*1e6)
+    axes[1,1].plot(theta_grid, vals, color=THEME[i], linestyle=LSTYLES[i], linewidth=3.0,
+                   label=fr"$E_0={E0:.0e}$ V m$^{{-1}}$")
+style_axis(axes[1,1], r"$\theta_{curc}$", r"$\Omega_R/2\pi$ (MHz)", "D. Sensitivity to THz Field Amplitude")
+axes[1,1].legend(fontsize=9)
+
+paths.append(savefig("Figure_13_Sensitivity_analysis.png"))
+
+# ============================================================
+# Save summary and zip
+# ============================================================
+summary = {
+    "De0_kJmol": De0_kJmol,
+    "mu_eff_kg": mu_eff,
+    "omega0_rad_s": omega0,
+    "omega0_THz": omega0/(2*np.pi*1e12),
+    "a0_m_inv": a0,
+    "lambda0": lambda0,
+    "xe0": xe0,
+    "nu_max_native": int(nu_max(0)),
+    "alpha": alpha,
+    "eta": eta,
+    "chi": chi,
+    "gamma0_s_inv": gamma0,
+    "J0_fraction_De0": 0.02,
+    "J0_J": J0,
+    "note": "Plots rebuilt from manuscript equations. Transition dipoles use numerical Morse eigenfunction overlaps. J0 remains a model parameter constrained by local-mode validity."
+}
+
+summary_path = os.path.join(outdir, "rebuilt_model_summary.json")
+with open(summary_path, "w") as f:
+    json.dump(summary, f, indent=2)
+paths.append(summary_path)
+
+zip_path = "/mnt/data/rebuilt_amyloid_curcumin_thz_plots.zip"
+with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for p in paths:
+        zf.write(p, arcname=os.path.basename(p))
+
+print("Generated rebuilt plots:")
+for p in paths:
+    print(os.path.basename(p))
+print("\nArchive:", zip_path)
+print("\nKey derived values:")
+print(f"a0 = {a0:.4e} m^-1")
+print(f"lambda0 = {lambda0:.4f}")
+print(f"x_e0 = {xe0:.4e}")
+print(f"nu_max(0) = {int(nu_max(0))}")
+print(f"J0 = {J0:.4e} J = {J0*NA/1000:.4f} kJ/mol")
